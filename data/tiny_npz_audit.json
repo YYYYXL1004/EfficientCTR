@@ -1,0 +1,54 @@
+{
+  "purpose": "demo only; encoded-row matches are not necessarily identical raw rows",
+  "columns": [
+    "userid",
+    "adgroup_id",
+    "pid",
+    "cate_id",
+    "campaign_id",
+    "customer",
+    "brand",
+    "cms_segid",
+    "cms_group_id",
+    "final_gender_code",
+    "age_level",
+    "pvalue_level",
+    "shopping_level",
+    "occupation",
+    "clk"
+  ],
+  "splits": {
+    "train": {
+      "rows": 100,
+      "unique_encoded_rows": 100,
+      "label_counts": {
+        "0": 96,
+        "1": 4
+      },
+      "sha256": "757b787415e73116929c59439fda3acaa7624e75cfcd7a7d9a5e6df087b7c95b"
+    },
+    "valid": {
+      "rows": 100,
+      "unique_encoded_rows": 100,
+      "label_counts": {
+        "0": 96,
+        "1": 4
+      },
+      "sha256": "8a5169d44d0a0f0078b64c5786e50c42d2b07d906b66076cc01f267831550a34"
+    },
+    "test": {
+      "rows": 100,
+      "unique_encoded_rows": 100,
+      "label_counts": {
+        "0": 96,
+        "1": 4
+      },
+      "sha256": "8a5169d44d0a0f0078b64c5786e50c42d2b07d906b66076cc01f267831550a34"
+    }
+  },
+  "unique_encoded_overlap": {
+    "train_vs_valid": 95,
+    "train_vs_test": 95,
+    "valid_vs_test": 100
+  }
+}

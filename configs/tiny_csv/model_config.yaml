@@ -1,0 +1,37 @@
+Base:
+    num_workers: 0
+    num_threads: 2
+    preprocess_backend: tiny_local
+    tiny_max_rows: 10000
+    verbose: 0
+    early_stop_patience: 2
+    save_best_only: true
+    eval_steps: null
+    group_id: null
+    use_features: null
+    feature_specs: null
+    feature_config: null
+    gpu: -1
+    amp: false
+
+DeepFM_tiny_csv:
+    model: DeepFM
+    dataset_id: tiny_csv_smoke
+    loss: binary_crossentropy
+    metrics: [logloss, AUC]
+    task: binary_classification
+    optimizer: adam
+    hidden_units: [64, 32]
+    hidden_activations: relu
+    net_regularizer: 0
+    embedding_regularizer: 0
+    learning_rate: 0.001
+    batch_norm: false
+    net_dropout: 0
+    batch_size: 32
+    embedding_dim: 4
+    epochs: 1
+    shuffle: true
+    seed: 2019
+    monitor: AUC
+    monitor_mode: max

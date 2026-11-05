@@ -1,0 +1,12 @@
+# Raw Tiny CSV, transformed with the checked-out FuxiCTR FeatureProcessor.
+# The supplied train/valid splits overlap. This is only a preprocessing demo.
+tiny_csv_smoke:
+    data_root: data/processed
+    data_format: csv
+    train_data: third_party/FuxiCTR/data/tiny_csv/train_sample.csv
+    valid_data: third_party/FuxiCTR/data/tiny_csv/valid_sample.csv
+    test_data: null
+    min_categr_count: 1
+    feature_cols:
+        - {name: [userid, adgroup_id, pid, cate_id, campaign_id, customer, brand, cms_segid, cms_group_id, final_gender_code, age_level, pvalue_level, shopping_level, occupation], active: true, dtype: str, type: categorical}
+    label_col: {name: clk, dtype: float}

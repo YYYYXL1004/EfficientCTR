@@ -1,0 +1,6 @@
+# Install the platform-appropriate PyTorch separately (see docs/environment.md).
+# FuxiCTR currently calls scan_csv(dtypes=...), removed in Polars 2.0.
+polars>=1,<2
+# Editable install keeps model_zoo and the matching FuxiCTR core in the same checkout.
+-e ./third_party/FuxiCTR
+packaging

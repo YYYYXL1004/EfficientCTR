@@ -1,0 +1,7 @@
+# Upstream preprocessed demo; this split is NOT independent. Smoke tests only.
+tiny_npz:
+    data_root: third_party/FuxiCTR/data
+    data_format: npz
+    train_data: third_party/FuxiCTR/data/tiny_npz/train.npz
+    valid_data: third_party/FuxiCTR/data/tiny_npz/valid.npz
+    test_data: null
