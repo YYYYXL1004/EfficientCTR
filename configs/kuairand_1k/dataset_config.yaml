@@ -1,0 +1,8 @@
+kuairand_1k:
+    data_root: data/processed/
+    data_format: parquet
+    train_data: data/processed/kuairand_1k/train.parquet
+    valid_data: data/processed/kuairand_1k/valid.parquet
+    test_data: data/processed/kuairand_1k/test.parquet
+    user_info: data/processed/kuairand_1k/user_info.parquet
+    item_info: data/processed/kuairand_1k/item_info.parquet
