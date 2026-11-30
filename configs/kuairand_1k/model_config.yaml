@@ -1,0 +1,156 @@
+Base:
+    dataset_id: kuairand_1k
+    loss: binary_crossentropy
+    metrics: [logloss, AUC]
+    task: binary_classification
+    optimizer: adam
+    learning_rate: 1.0e-3
+    embedding_regularizer: 1.0e-5
+    net_regularizer: 0
+    embedding_dim: 16
+    batch_size: 4096
+    eval_batch_size: 8192
+    num_workers: 4
+    epochs: 10
+    early_stop_patience: 2
+    shuffle: true
+    seed: 2026
+    gpu: 0
+    amp: true
+    amp_dtype: bf16
+    log_interval: 500
+    verbose: 1
+    save_best_only: true
+    eval_steps: null
+    group_id: user_index
+    use_features: null
+    feature_specs: null
+    feature_config: null
+    monitor: AUC
+    monitor_mode: max
+
+# ================== 经典与长序列 Baseline ==================
+
+# 1. 纯非序列特征交互基线（不使用用户历史）
+DCNv2_nohist:
+    model: LongDCNv2
+    use_history: false
+    max_len: 1
+    model_structure: parallel
+    num_cross_layers: 3
+    parallel_dnn_hidden_units: [512, 256, 128]
+    dnn_activations: ReLU
+    net_dropout: 0.1
+    batch_norm: true
+
+# 2. 固定历史均值池化对照组（用于剥离“多喂历史信息”与“注意力结构”的各自增益）
+DCNv2_meanpool_L50:
+    model: LongDCNv2
+    use_history: true
+    max_len: 50
+    model_structure: parallel
+    num_cross_layers: 3
+    parallel_dnn_hidden_units: [512, 256, 128]
+    dnn_activations: ReLU
+    net_dropout: 0.1
+    batch_norm: true
+
+# 3. 短序列目标感知注意力基线（L=50）
+DIN_L50:
+    model: LongDIN
+    use_history: true
+    max_len: 50
+    dnn_hidden_units: [512, 256, 128]
+    dnn_activations: ReLU
+    attention_hidden_units: [64, 32]
+    attention_hidden_activations: ReLU
+    attention_dropout: 0.0
+    din_use_softmax: true
+    net_dropout: 0.1
+    batch_norm: true
+
+# 4. 长序列两阶段软检索基线 SIM（L=500 -> Top-50）
+SIM_L500:
+    model: LongSIM
+    use_history: true
+    max_len: 500
+    short_seq_len: 50
+    topk: 50
+    gsu_type: soft
+    attention_dim: 64
+    num_heads: 4
+    alpha: 0.5
+    beta: 1.0
+    dnn_hidden_units: [512, 256, 128]
+    dnn_activations: ReLU
+    attention_dropout: 0.0
+    net_dropout: 0.1
+    batch_norm: true
+    batch_size: 2048
+    eval_batch_size: 4096
+
+# 5. 长序列一致性两阶段检索基线 TWIN（L=500 -> Top-50）
+TWIN_L500:
+    model: LongTWIN
+    use_history: true
+    max_len: 500
+    short_seq_len: 50
+    topk: 50
+    attention_dim: 64
+    num_heads: 4
+    Kc_cross_features: 0
+    dnn_hidden_units: [512, 256, 128]
+    dnn_activations: ReLU
+    attention_dropout: 0.0
+    net_dropout: 0.1
+    batch_norm: true
+    batch_size: 2048
+    eval_batch_size: 4096
+
+# ================== 自研 Token Mixing 与长序列融合架构 ==================
+
+# 6. 纯非序列 RankMixer（6 语义 Token x 96 维，对比 DCNv2_nohist）
+RankMixer_nohist:
+    model: RankMixerCTR
+    use_history: false
+    max_len: 1
+    token_dim: 96
+    num_layers: 3
+    ffn_mult: 2
+    net_dropout: 0.1
+    use_mixing: true
+    shared_ffn: false
+
+# 7. V1 融合：TWIN 两阶段长序列检索 + RankMixer 统一深度交互（8 Token x 128 维）
+LongSeqRankMixer_L500: &longseq_rankmixer
+    model: LongSeqRankMixer
+    use_history: true
+    max_len: 500
+    short_seq_len: 50
+    topk: 50
+    token_dim: 128
+    num_layers: 3
+    ffn_mult: 2
+    num_heads: 4
+    net_dropout: 0.1
+    use_mixing: true
+    shared_ffn: false
+    batch_size: 2048
+    eval_batch_size: 4096
+
+# 8. V2 融合：轻量 MixFormer（Token Mixing 与 Top-K 长序列 Cross-Attention 交替双向耦合）
+LiteMixFormer_L500:
+    <<: *longseq_rankmixer
+    model: LiteMixFormer
+
+# ================== 核心消融实验配置 ==================
+
+# 消融 A：将 Per-Token FFN 替换为 Shared FFN
+LongSeqRankMixer_sharedFFN:
+    <<: *longseq_rankmixer
+    shared_ffn: true
+
+# 消融 B：去掉无参 Multi-head Token Mixing（仅保留 Per-Token FFN）
+LongSeqRankMixer_noMix:
+    <<: *longseq_rankmixer
+    use_mixing: false
