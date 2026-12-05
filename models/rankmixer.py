@@ -185,6 +185,60 @@ class RankMixerBlock(nn.Module):
         return x
 
 
+class LowRankCrossHighway(nn.Module):
+    """轻量低秩显式乘性交叉高速路（借鉴 DCNv2 Low-Rank CrossNet 与 UniDot 乘性交互思想）。
+
+    核心公式：
+        x_{l+1} = x_0 * (U_l(V_l(x_l)) + b_l) + x_l
+    作用：与 RankMixer 主干并联，直接对原始非序列特征 Embedding 做低秩显式多项式交叉，
+    补齐 Token Mixing 在细粒度字段级乘性交互上的短板，同时只增加极少量稠密参数（~0.1M）。
+    """
+
+    def __init__(
+        self,
+        input_dim: int,
+        out_dim: int,
+        num_layers: int = 2,
+        low_rank: int = 32,
+        dropout: float = 0.1,
+    ):
+        super().__init__()
+        self.input_dim = int(input_dim)
+        self.out_dim = int(out_dim)
+        self.num_layers = int(num_layers)
+        self.low_rank = int(low_rank)
+
+        self.in_norm = nn.LayerNorm(self.input_dim)
+        self.v_layers = nn.ModuleList([
+            nn.Linear(self.input_dim, self.low_rank, bias=False)
+            for _ in range(self.num_layers)
+        ])
+        self.u_layers = nn.ModuleList([
+            nn.Linear(self.low_rank, self.input_dim, bias=True)
+            for _ in range(self.num_layers)
+        ])
+        self.proj = nn.Sequential(
+            nn.Linear(self.input_dim, self.out_dim),
+            nn.LayerNorm(self.out_dim),
+            nn.Dropout(dropout) if dropout > 0 else nn.Identity(),
+        )
+        self._init_small_residual()
+
+    def _init_small_residual(self):
+        """小方差残差初始化，保证训练初期交叉分支近似恒等映射，避免冲击主干收敛。"""
+        scale = (2.0 * max(1, self.num_layers)) ** -0.5 * 0.1
+        for u in self.u_layers:
+            nn.init.xavier_normal_(u.weight, gain=scale)
+            nn.init.zeros_(u.bias)
+
+    def forward(self, x_raw: torch.Tensor) -> torch.Tensor:
+        x0 = self.in_norm(x_raw)
+        xl = x0
+        for v_proj, u_proj in zip(self.v_layers, self.u_layers):
+            xl = x0 * u_proj(v_proj(xl)) + xl
+        return self.proj(xl)
+
+
 class ConsistentTwoStageSeqEncoder(nn.Module):
     """一致性两阶段长序列检索编码器（借鉴 TWIN 的 CP-GSU + ESU 思想）。
 
@@ -506,7 +560,7 @@ class _BaseRankMixerLongCTR(BaseModel):
 
 
 class RankMixerCTR(_BaseRankMixerLongCTR):
-    """纯非序列 RankMixer 精排模型（用于与 DCNv2_nohist 公平对比特征交互能力）。"""
+    """纯非序列 RankMixer 精排模型（可选并联轻量 Low-Rank 显式乘性交叉高速路）。"""
 
     def __init__(
         self,
@@ -521,6 +575,9 @@ class RankMixerCTR(_BaseRankMixerLongCTR):
         net_dropout=0.1,
         use_mixing=True,
         shared_ffn=False,
+        use_cross_highway=False,
+        cross_layers=2,
+        cross_rank=32,
         **kwargs,
     ):
         super().__init__(
@@ -531,6 +588,7 @@ class RankMixerCTR(_BaseRankMixerLongCTR):
             embedding_dim=embedding_dim,
             **kwargs,
         )
+        self.use_cross_highway = bool(use_cross_highway)
         self.tokenizer = SemanticTokenizer(self.group_dims, token_dim=token_dim, dropout=net_dropout)
         n_tokens = self.tokenizer.num_tokens
         self.blocks = nn.ModuleList([
@@ -545,9 +603,22 @@ class RankMixerCTR(_BaseRankMixerLongCTR):
             for _ in range(int(num_layers))
         ])
         self.final_norm = nn.LayerNorm(token_dim)
+        if self.use_cross_highway:
+            raw_dim = sum(self.group_dims.values())
+            self.cross_highway = LowRankCrossHighway(
+                input_dim=raw_dim,
+                out_dim=token_dim,
+                num_layers=cross_layers,
+                low_rank=cross_rank,
+                dropout=net_dropout,
+            )
+            head_in_dim = token_dim * 2
+        else:
+            self.cross_highway = None
+            head_in_dim = token_dim
         # 按 RankMixer 论文设计对输出 Token 做 Mean Pooling（[B, T, D] -> [B, D]），
         # 避免展平高维直连单输出线性层在 Adam 初期导致 logit 过大、Sigmoid 饱和死梯度
-        self.head = nn.Linear(token_dim, 1)
+        self.head = nn.Linear(head_in_dim, 1)
 
         self.compile(kwargs["optimizer"], kwargs["loss"], learning_rate)
         self.reset_parameters()
@@ -555,6 +626,8 @@ class RankMixerCTR(_BaseRankMixerLongCTR):
         for blk in self.blocks:
             if not blk.ffn.shared_ffn:
                 blk.ffn._init_per_token_weights(residual_scale=res_scale)
+        if self.cross_highway is not None:
+            self.cross_highway._init_small_residual()
         nn.init.normal_(self.head.weight, mean=0.0, std=0.01)
         nn.init.zeros_(self.head.bias)
         self.model_to_device()
@@ -567,6 +640,10 @@ class RankMixerCTR(_BaseRankMixerLongCTR):
             tokens = blk(tokens)
         tokens = self.final_norm(tokens)
         pooled = tokens.mean(dim=1)            # [B, D]
+        if self.cross_highway is not None:
+            x_raw = torch.cat([grouped_embs[name] for name in self.tokenizer.group_names], dim=-1)
+            cross_vec = self.cross_highway(x_raw)
+            pooled = torch.cat([pooled, cross_vec], dim=-1)
         logits = self.head(pooled)
         y_pred = self.output_activation(logits)
         return {"y_pred": y_pred}
@@ -597,6 +674,9 @@ class LongSeqRankMixer(_BaseRankMixerLongCTR):
         net_dropout=0.1,
         use_mixing=True,
         shared_ffn=False,
+        use_cross_highway=False,
+        cross_layers=2,
+        cross_rank=32,
         **kwargs,
     ):
         super().__init__(
@@ -607,6 +687,7 @@ class LongSeqRankMixer(_BaseRankMixerLongCTR):
             embedding_dim=embedding_dim,
             **kwargs,
         )
+        self.use_cross_highway = bool(use_cross_highway)
         self.tokenizer = SemanticTokenizer(self.group_dims, token_dim=token_dim, dropout=net_dropout)
         self.seq_encoder = ConsistentTwoStageSeqEncoder(
             item_dim=self.item_info_dim,
@@ -630,8 +711,21 @@ class LongSeqRankMixer(_BaseRankMixerLongCTR):
             for _ in range(int(num_layers))
         ])
         self.final_norm = nn.LayerNorm(token_dim)
+        if self.use_cross_highway:
+            raw_dim = sum(self.group_dims.values())
+            self.cross_highway = LowRankCrossHighway(
+                input_dim=raw_dim,
+                out_dim=token_dim,
+                num_layers=cross_layers,
+                low_rank=cross_rank,
+                dropout=net_dropout,
+            )
+            head_in_dim = token_dim * 2
+        else:
+            self.cross_highway = None
+            head_in_dim = token_dim
         # 按 RankMixer 论文做 Mean Pooling（[B, T, D] -> [B, D]）+ 小方差输出头初始化，杜绝 Sigmoid 饱和
-        self.head = nn.Linear(token_dim, 1)
+        self.head = nn.Linear(head_in_dim, 1)
 
         self.compile(kwargs["optimizer"], kwargs["loss"], learning_rate)
         self.reset_parameters()
@@ -639,6 +733,8 @@ class LongSeqRankMixer(_BaseRankMixerLongCTR):
         for blk in self.blocks:
             if not blk.ffn.shared_ffn:
                 blk.ffn._init_per_token_weights(residual_scale=res_scale)
+        if self.cross_highway is not None:
+            self.cross_highway._init_small_residual()
         nn.init.normal_(self.head.weight, mean=0.0, std=0.01)
         nn.init.zeros_(self.head.bias)
         self.model_to_device()
@@ -656,6 +752,10 @@ class LongSeqRankMixer(_BaseRankMixerLongCTR):
             tokens = blk(tokens)
         tokens = self.final_norm(tokens)
         pooled = tokens.mean(dim=1)                   # [B, D]
+        if self.cross_highway is not None:
+            x_raw = torch.cat([grouped_embs[name] for name in self.tokenizer.group_names], dim=-1)
+            cross_vec = self.cross_highway(x_raw)
+            pooled = torch.cat([pooled, cross_vec], dim=-1)
         logits = self.head(pooled)
         y_pred = self.output_activation(logits)
         return {"y_pred": y_pred}

@@ -154,3 +154,70 @@ LongSeqRankMixer_sharedFFN:
 LongSeqRankMixer_noMix:
     <<: *longseq_rankmixer
     use_mixing: false
+
+# 改进 C：RankMixer + 轻量低秩显式乘性交叉高速路（Low-Rank CrossNet Highway）
+RankMixerCross_nohist:
+    model: RankMixerCTR
+    use_history: false
+    max_len: 1
+    token_dim: 96
+    num_layers: 3
+    ffn_mult: 2
+    net_dropout: 0.1
+    use_mixing: true
+    shared_ffn: false
+    use_cross_highway: true
+    cross_layers: 2
+    cross_rank: 32
+
+LongSeqRankMixerCross_L500:
+    <<: *longseq_rankmixer
+    use_cross_highway: true
+    cross_layers: 2
+    cross_rank: 32
+
+# 微调对照：降学习率 + 轻正则 + 更低秩 Cross，验证抑制 One-Epoch 过拟合的真实收益
+RankMixer_nohist_lr5e4:
+    model: RankMixerCTR
+    use_history: false
+    max_len: 1
+    token_dim: 96
+    num_layers: 3
+    ffn_mult: 2
+    learning_rate: 5.0e-4
+    net_dropout: 0.15
+    net_regularizer: 1.0e-5
+    use_mixing: true
+    shared_ffn: false
+
+RankMixerCross_nohist_c2r16:
+    model: RankMixerCTR
+    use_history: false
+    max_len: 1
+    token_dim: 96
+    num_layers: 3
+    ffn_mult: 2
+    learning_rate: 5.0e-4
+    net_dropout: 0.2
+    net_regularizer: 1.0e-5
+    use_mixing: true
+    shared_ffn: false
+    use_cross_highway: true
+    cross_layers: 2
+    cross_rank: 16
+
+RankMixerCross_nohist_c1r16:
+    model: RankMixerCTR
+    use_history: false
+    max_len: 1
+    token_dim: 96
+    num_layers: 3
+    ffn_mult: 2
+    learning_rate: 5.0e-4
+    net_dropout: 0.15
+    net_regularizer: 1.0e-5
+    use_mixing: true
+    shared_ffn: false
+    use_cross_highway: true
+    cross_layers: 1
+    cross_rank: 16

@@ -15,6 +15,7 @@ from fuxictr.features import FeatureMap
 from models.rankmixer import (
     LiteMixFormer,
     LongSeqRankMixer,
+    LowRankCrossHighway,
     MultiHeadTokenMixer,
     PerTokenFFN,
     RankMixerCTR,
@@ -106,6 +107,22 @@ class TestRankMixerModules(unittest.TestCase):
         out_loop = torch.stack(out_loop, dim=1)
         self.assertTrue(torch.allclose(out_einsum, out_loop, rtol=1e-5, atol=1e-6))
 
+    def test_low_rank_cross_highway_exact_formula(self):
+        """验证 LowRankCrossHighway 严格满足 x_{l+1} = x_0 * (U_l(V_l(x_l)) + b_l) + x_l。"""
+        torch.manual_seed(11)
+        cross = LowRankCrossHighway(input_dim=12, out_dim=8, num_layers=2, low_rank=4, dropout=0.0)
+        cross.eval()
+        x_raw = torch.randn(3, 12)
+        out = cross(x_raw)
+
+        x0 = cross.in_norm(x_raw)
+        xl = x0
+        for l in range(2):
+            xl = x0 * (xl @ cross.v_layers[l].weight.t() @ cross.u_layers[l].weight.t() + cross.u_layers[l].bias) + xl
+        expected = cross.proj(xl)
+        self.assertEqual(tuple(out.shape), (3, 8))
+        self.assertTrue(torch.allclose(out, expected, rtol=1e-5, atol=1e-6))
+
     def test_end_to_end_models_forward_backward_and_empty_history(self):
         """验证 RankMixerCTR / LongSeqRankMixer / LiteMixFormer 的前反向、非零梯度及全空历史零 NaN。"""
         fmap = _make_dummy_feature_map()
@@ -121,7 +138,9 @@ class TestRankMixerModules(unittest.TestCase):
         )
         cases = [
             (RankMixerCTR, {**common, "token_dim": 24}),  # 6 非序列组整除 24
+            (RankMixerCTR, {**common, "token_dim": 24, "use_cross_highway": True, "cross_layers": 2, "cross_rank": 8}),
             (LongSeqRankMixer, {**common, "token_dim": 32, "num_heads": 4, "short_seq_len": 6, "topk": 6}),
+            (LongSeqRankMixer, {**common, "token_dim": 32, "num_heads": 4, "short_seq_len": 6, "topk": 6, "use_cross_highway": True, "cross_layers": 2, "cross_rank": 8}),
             (LiteMixFormer, {**common, "token_dim": 32, "num_heads": 4, "short_seq_len": 6, "topk": 6}),
         ]
 
