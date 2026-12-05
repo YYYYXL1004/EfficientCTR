@@ -123,6 +123,48 @@ class TestRankMixerModules(unittest.TestCase):
         self.assertEqual(tuple(out.shape), (3, 8))
         self.assertTrue(torch.allclose(out, expected, rtol=1e-5, atol=1e-6))
 
+    def test_seq_grad_decoupling_blocks_history_only_item_grad(self):
+        """验证 seq_grad_scale=0.0 时仅阻断历史序列对共享物品 Embedding 表的梯度，主塔与序列编码器仍正常更新。"""
+        fmap = _make_dummy_feature_map()
+        model = LongSeqRankMixer(
+            fmap,
+            optimizer="adam",
+            loss="binary_crossentropy",
+            learning_rate=1e-3,
+            embedding_dim=8,
+            token_dim=32,
+            num_layers=1,
+            ffn_mult=2,
+            num_heads=4,
+            short_seq_len=4,
+            topk=4,
+            net_dropout=0.0,
+            use_cross_highway=True,
+            cross_layers=1,
+            cross_rank=8,
+            seq_grad_scale=0.0,
+            gpu=-1,
+        )
+        batch = _make_dummy_batch(bsz=2, seq_len=6, empty_history=False)
+        # 历史全用 video_id=10，目标全用 video_id=20，彻底隔离两者在共享表中的行号
+        vid = batch[1]["video_id"].view(2, 7)
+        vid[:, :-1] = 10
+        vid[:, -1] = 20
+        batch[1]["video_id"] = vid.reshape(-1)
+
+        out = model(batch)
+        loss = model.compute_loss(out, model.get_labels(batch))
+        loss.backward()
+
+        vid_weight = model.embedding_layer.embedding_layers["video_id"].weight
+        self.assertIsNotNone(vid_weight.grad)
+        # 仅出现在历史里的 id=10 必须严格 0 梯度；出现在目标里的 id=20 必须有非零梯度
+        self.assertEqual(torch.count_nonzero(vid_weight.grad[10]).item(), 0)
+        self.assertGreater(torch.count_nonzero(vid_weight.grad[20]).item(), 0)
+        # 序列编码器自身参数必须正常收到梯度
+        seq_grads = [p.grad for p in model.seq_encoder.parameters() if p.grad is not None]
+        self.assertTrue(any(torch.count_nonzero(g).item() > 0 for g in seq_grads))
+
     def test_end_to_end_models_forward_backward_and_empty_history(self):
         """验证 RankMixerCTR / LongSeqRankMixer / LiteMixFormer 的前反向、非零梯度及全空历史零 NaN。"""
         fmap = _make_dummy_feature_map()

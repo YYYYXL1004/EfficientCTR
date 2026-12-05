@@ -472,6 +472,7 @@ class _BaseRankMixerLongCTR(BaseModel):
         embedding_dim=16,
         embedding_regularizer=None,
         net_regularizer=None,
+        seq_grad_scale=1.0,
         **kwargs,
     ):
         # 为 FuxiCTR BaseModel 补齐常用默认键，方便独立实例化与单元测试
@@ -495,6 +496,9 @@ class _BaseRankMixerLongCTR(BaseModel):
         )
         self.feature_map = feature_map
         self.embedding_dim = int(embedding_dim)
+        self.seq_grad_scale = float(seq_grad_scale)
+        if not (0.0 <= self.seq_grad_scale <= 1.0):
+            raise ValueError(f"seq_grad_scale 必须在 [0.0, 1.0] 之间，收到: {self.seq_grad_scale}")
         self.item_feats = [
             f for f, s in feature_map.features.items() if s.get("source") == "item"
         ]
@@ -545,6 +549,12 @@ class _BaseRankMixerLongCTR(BaseModel):
 
         target_emb = torch.cat(target_parts, dim=-1)  # [B, item_info_dim]
         seq_emb = torch.cat(seq_parts, dim=-1)        # [B, L, item_info_dim]
+        # 序列侧 Embedding 梯度解耦：抑制长序列对共享稀疏 ID Embedding 表的高频反传过拟合
+        # seq_grad_scale == 0.0 等价于 stop_gradient；0 < scale < 1 仅按比例缩放反传给共享表的序列梯度
+        if self.seq_grad_scale == 0.0:
+            seq_emb = seq_emb.detach()
+        elif self.seq_grad_scale < 1.0:
+            seq_emb = seq_emb * self.seq_grad_scale + seq_emb.detach() * (1.0 - self.seq_grad_scale)
 
         # 按预设语义组拼接成每个组对应的稠密输入向量
         grouped_embs = {}

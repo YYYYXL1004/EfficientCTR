@@ -176,6 +176,66 @@ LongSeqRankMixerCross_L500:
     cross_layers: 2
     cross_rank: 32
 
+# ================== L=2000 超长序列扩展对照（40x 两阶段检索压缩：2000 -> Top-50） ==================
+
+TWIN_L2000:
+    model: LongTWIN
+    use_history: true
+    max_len: 2000
+    short_seq_len: 50
+    topk: 50
+    attention_dim: 64
+    num_heads: 4
+    Kc_cross_features: 0
+    dnn_hidden_units: [512, 256, 128]
+    dnn_activations: ReLU
+    attention_dropout: 0.0
+    net_dropout: 0.1
+    batch_norm: true
+    batch_size: 1024
+    eval_batch_size: 2048
+
+LongSeqRankMixer_L2000:
+    <<: *longseq_rankmixer
+    max_len: 2000
+    batch_size: 1024
+    eval_batch_size: 2048
+
+LongSeqRankMixerCross_L2000:
+    <<: *longseq_rankmixer
+    max_len: 2000
+    use_cross_highway: true
+    cross_layers: 2
+    cross_rank: 32
+    batch_size: 1024
+    eval_batch_size: 2048
+
+# ================== 序列侧 Embedding 梯度解耦实验（验证共享 ID 过拟合归因） ==================
+
+LongSeqRankMixerCross_L500_sg:
+    <<: *longseq_rankmixer
+    use_cross_highway: true
+    cross_layers: 2
+    cross_rank: 32
+    seq_grad_scale: 0.0
+
+LongSeqRankMixerCross_L500_gs01:
+    <<: *longseq_rankmixer
+    use_cross_highway: true
+    cross_layers: 2
+    cross_rank: 32
+    seq_grad_scale: 0.1
+
+LongSeqRankMixerCross_L2000_sg:
+    <<: *longseq_rankmixer
+    max_len: 2000
+    use_cross_highway: true
+    cross_layers: 2
+    cross_rank: 32
+    seq_grad_scale: 0.0
+    batch_size: 1024
+    eval_batch_size: 2048
+
 # 微调对照：降学习率 + 轻正则 + 更低秩 Cross，验证抑制 One-Epoch 过拟合的真实收益
 RankMixer_nohist_lr5e4:
     model: RankMixerCTR
