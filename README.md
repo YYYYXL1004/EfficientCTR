@@ -11,7 +11,11 @@
 
 ---
 
-## 一、核心工程与架构亮点
+## 一、模型架构与核心工程亮点
+
+<p align="center">
+  <img src="assets/fig_architecture.png" width="95%" alt="EfficientCTR Architecture: Long-Sequence RankMixer + Low-Rank Cross Highway + Stop-Gradient Decoupling" />
+</p>
 
 1. **严格无时间穿越的 KuaiRand-1K 长序列基准（`scripts/prepare_kuairand.py`）**
    - 过滤随机探索流量（`is_rand == 0`），剔除全部曝光后反馈列（`play_time_ms`、`is_like`、`long_view` 等）及存在未来泄漏风险的全局 `item_statistics` 表。
@@ -91,7 +95,7 @@
 
 ```text
 EfficientCTR/
-├── assets/                  # 论文级全量实验对比图、消融曲线与三线汇总表
+├── assets/                  # 模型架构图、论文级全量实验对比图、消融曲线与三线汇总表
 ├── configs/
 │   ├── kuairand_1k/         # KuaiRand-1K 正式实验与消融配置
 │   ├── tiny_npz/            # FuxiCTR 官方 Tiny 冒烟配置（仅用于程序排错）

@@ -1,16 +1,19 @@
-"""RankMixer 与轻量 MixFormer 精排架构实现（面向长序列 CTR 预估）。
+"""面向长序列 CTR 精排的 RankMixer + 两阶段长序列检索 + 低秩 Cross 架构实现。
 
-参考论文：
+参考论文与核心机制：
 1. RankMixer (arXiv:2507.15551): Semantic Tokenization + 无参 Multi-head Token Mixing + Per-Token FFN
-2. MixFormer (arXiv:2602.14110): 非序列特征 Mixing 与用户行为序列的双向联合交互
-3. TWIN (KDD 2023): 一致性两阶段长序列检索（CP-GSU + ESU）
+2. TWIN (KDD 2023): 一致性两阶段长序列检索（共享投影空间的 CP-GSU 粗排 + ESU 精排）
+3. DCNv2 (WWW 2021) & UniDot (arXiv:2608.16797): 借鉴低秩显式乘性交叉（Low-Rank CrossNet）与
+   显式乘性交叉高速路思想，与 RankMixer 主干并联以补齐字段级乘性交互短板
+4. 序列侧梯度解耦（Stop-Gradient / Straight-Through Scaling）：阻断或衰减长序列回流至共享稀疏
+   Embedding 表的梯度，抑制高频 ID 冲刷过拟合，同时降低反向显存与原子加开销
 
-本文件提供三个可直接注册训练的精排模型（统一兼容 FastLongCTRDataLoader）：
-- RankMixerCTR:     纯非序列特征 RankMixer 基线（对比 DCNv2_nohist）
-- LongSeqRankMixer: V1 融合模型 —— TWIN 两阶段长序列检索产出短期/长期兴趣 Token，
-                    与非序列语义 Token 拼接后进入多层 RankMixer 骨干统一交互
-- LiteMixFormer:    V2 融合模型 —— 在 RankMixer 骨干中交替执行「非序列 Token Mixing」
-                    与「上下文感知动态 Query 对 Top-K 长序列的 Cross-Attention」
+文件结构（按重要性从上到下排列）：
+- Part 1: 核心构建模块（SemanticTokenizer / MultiHeadTokenMixer / PerTokenFFN /
+          RankMixerBlock / LowRankCrossHighway / ConsistentTwoStageSeqEncoder）
+- Part 2: 主力精排模型（_BaseRankMixerLongCTR / LongSeqRankMixer / RankMixerCTR）
+- Part 3: 语义分组辅助函数（_build_semantic_groups）
+- Part 4: 早期探索变体（ContextGuidedCrossAttention / LiteMixFormer，保留兼容单测与历史配置）
 """
 import math
 import torch
@@ -18,6 +21,11 @@ from torch import nn
 import torch.nn.functional as F
 from fuxictr.pytorch.models import BaseModel
 from fuxictr.pytorch.layers import FeatureEmbeddingDict
+
+
+# ==============================================================================
+# Part 1: 核心构建模块（主力架构组件）
+# ==============================================================================
 
 
 class SemanticTokenizer(nn.Module):
@@ -96,7 +104,7 @@ class PerTokenFFN(nn.Module):
 
     【核心动机】
     在 NLP 中所有词共享同一套语义空间，因此 Transformer 用 Shared FFN；
-    但在 CTR 精排中，每个 Token 承载不同语义域（用户/物品/上下文/长期兴趣），
+    但在 CTR 精排中，每个 Token 承载不同语义域（用户/物品/上下文/短期兴趣/长期兴趣），
     共享 FFN 会强制异构特征同构化。Per-Token FFN 为每个 Token 分配独立的两层 MLP 权重，
     并用 `torch.einsum` 一次 batched GEMM 并行算完，避免 Python for 循环拖慢 GPU。
 
@@ -186,12 +194,15 @@ class RankMixerBlock(nn.Module):
 
 
 class LowRankCrossHighway(nn.Module):
-    """轻量低秩显式乘性交叉高速路（借鉴 DCNv2 Low-Rank CrossNet 与 UniDot 乘性交互思想）。
+    """轻量低秩显式乘性交叉高速路（借鉴 DCNv2 Low-Rank CrossNet 与 UniDot 乘性交叉高速路思想）。
 
     核心公式：
         x_{l+1} = x_0 * (U_l(V_l(x_l)) + b_l) + x_l
-    作用：与 RankMixer 主干并联，直接对原始非序列特征 Embedding 做低秩显式多项式交叉，
-    补齐 Token Mixing 在细粒度字段级乘性交互上的短板，同时只增加极少量稠密参数（~0.1M）。
+
+    【设计动机】
+    RankMixer 通过「通道重排 + Per-Token MLP」擅长隐式高阶语义混合，但在细粒度字段级
+    显式乘性交叉（如 user_id × video_id / tab × primary_tag）上表达较弱；
+    将该低秩 Cross 分支与 RankMixer 主干并联，仅增加约 0.10M~0.16M Dense 参数即可显著补齐短板。
     """
 
     def __init__(
@@ -225,7 +236,7 @@ class LowRankCrossHighway(nn.Module):
         self._init_small_residual()
 
     def _init_small_residual(self):
-        """小方差残差初始化，保证训练初期交叉分支近似恒等映射，避免冲击主干收敛。"""
+        """小方差残差初始化：保证训练初期交叉分支近似恒等映射，避免冲击主干收敛。"""
         scale = (2.0 * max(1, self.num_layers)) ** -0.5 * 0.1
         for u in self.u_layers:
             nn.init.xavier_normal_(u.weight, gain=scale)
@@ -244,10 +255,10 @@ class ConsistentTwoStageSeqEncoder(nn.Module):
 
     1. 短期兴趣分支：直接对最近 `short_seq_len` 条历史做多头 Target Attention。
     2. 长期两阶段分支：
-       - GSU 粗检索阶段：在统一的投影空间内计算候选物品与长达 L=500~1000 条历史的
-         多头点积相似度，选出最相关的 Top-K 条历史（保证 GSU 与 ESU 特征空间一致）。
+       - GSU 粗检索阶段：在统一的投影空间内计算候选物品与长达 L=500~2000 条历史的
+         点积相似度，选出最相关的 Top-K 条历史（保证 GSU 与 ESU 特征空间一致）。
        - ESU 精排聚合阶段：对检索出的 Top-K 历史做多头 Attention 聚合，得到长期兴趣 Token。
-    3. 数值安全：全程在 FP32 下处理 mask 填充，空历史样本（全 0 mask）安全输出零向量，绝不出 NaN。
+    3. 数值安全：全程在 FP32 下处理 mask 填充与 softmax，空历史样本（全 0 mask）严格输出零向量，绝不出 NaN。
     """
 
     def __init__(
@@ -281,7 +292,7 @@ class ConsistentTwoStageSeqEncoder(nn.Module):
         self.long_v = nn.Linear(item_dim, token_dim, bias=False)
         self.long_o = nn.Sequential(nn.Linear(token_dim, token_dim), nn.LayerNorm(token_dim))
 
-        # 将 Top-K 检索出的原始 item 表示映射到 token_dim，供 V2 LiteMixFormer 交叉注意力使用
+        # 将 Top-K 检索出的原始 item 表示映射到 token_dim（供探索性变体 LiteMixFormer 复用）
         self.topk_proj = nn.Linear(item_dim, token_dim)
         self.attn_drop = nn.Dropout(dropout)
 
@@ -297,7 +308,7 @@ class ConsistentTwoStageSeqEncoder(nn.Module):
         k = k_seq.view(bsz, seq_len, self.num_heads, self.head_dim).transpose(1, 2)  # [B, H, L, d_h]
         v = v_seq.view(bsz, seq_len, self.num_heads, self.head_dim).transpose(1, 2)  # [B, H, L, d_h]
 
-        # 在 FP32 中算注意力分数与 softmax，彻底杜绝半精度溢出与空序列 NaN
+        # 在 FP32 中算注意力分数与 softmax，彻底杜绝 BF16/FP16 下溢与空序列 NaN
         scores = torch.matmul(q.float(), k.float().transpose(-1, -2)) * self.scale   # [B, H, 1, L]
         valid_mask = mask.view(bsz, 1, 1, seq_len) > 0.5
         has_any = valid_mask.any(dim=-1, keepdim=True)                               # [B, 1, 1, 1]
@@ -335,13 +346,13 @@ class ConsistentTwoStageSeqEncoder(nn.Module):
         k_long = self.long_k(seq_emb)     # [B, L, D]
         v_long = self.long_v(seq_emb)     # [B, L, D]
 
-        # 粗检索阶段（GSU）：按平均多头点积选出全局 Top-K 最相关历史物品（索引共享给所有头，便于 V2 复用）
+        # 粗检索阶段（GSU）：按缩放点积选出全局 Top-K 最相关历史物品
         gsu_scores = torch.einsum("bd,bld->bl", q_long.float(), k_long.float()) * (self.token_dim ** -0.5)
         gsu_scores = gsu_scores.masked_fill(mask <= 0.5, -1e9)
         k_take = min(self.topk, seq_len)
         _, topk_idx = torch.topk(gsu_scores, k=k_take, dim=-1, largest=True, sorted=True)  # [B, K]
 
-        # 收集 Top-K 的 K/V、掩码和原始特征
+        # 收集 Top-K 的 K/V 与掩码
         gather_d = topk_idx.unsqueeze(-1).expand(-1, -1, self.token_dim)
         k_topk = torch.gather(k_long, dim=1, index=gather_d)            # [B, K, D]
         v_topk = torch.gather(v_long, dim=1, index=gather_d)            # [B, K, D]
@@ -350,7 +361,7 @@ class ConsistentTwoStageSeqEncoder(nn.Module):
         # 精排聚合阶段（ESU）：在 Top-K 集合上做一致的多头 Target Attention
         long_tok = self.long_o(self._safe_mha(q_long, k_topk, v_topk, mask_topk))  # [B, token_dim]
 
-        # 顺便输出投影后的 Top-K 序列特征 [B, K, token_dim]，供 LiteMixFormer 双向交互使用
+        # 顺便输出投影后的 Top-K 序列特征 [B, K, token_dim]，供探索性变体 LiteMixFormer 复用
         gather_item = topk_idx.unsqueeze(-1).expand(-1, -1, self.item_dim)
         seq_topk_raw = torch.gather(seq_emb, dim=1, index=gather_item)
         seq_topk_tok = self.topk_proj(seq_topk_raw)                     # [B, K, token_dim]
@@ -358,110 +369,13 @@ class ConsistentTwoStageSeqEncoder(nn.Module):
         return short_tok, long_tok, seq_topk_tok, mask_topk
 
 
-class ContextGuidedCrossAttention(nn.Module):
-    """上下文感知的动态 Query 交叉注意力（借鉴 MixFormer 联合交互思想）。
-
-    将当前层经过 Token Mixing 后的全部语义 Token 压缩为动态 Query，
-    反过来对 Top-K 长序列做 Multi-Head Cross-Attention，提取“在当前高阶上下文条件下
-    用户最相关的动态兴趣”，再残差回注到序列 Token 中。
-    """
-
-    def __init__(self, token_dim: int, num_heads: int = 4, dropout: float = 0.1):
-        super().__init__()
-        assert token_dim % num_heads == 0
-        self.token_dim = int(token_dim)
-        self.num_heads = int(num_heads)
-        self.head_dim = self.token_dim // self.num_heads
-        self.scale = self.head_dim ** -0.5
-
-        self.norm_q = nn.LayerNorm(token_dim)
-        self.norm_kv = nn.LayerNorm(token_dim)
-        self.w_q = nn.Linear(token_dim, token_dim, bias=False)
-        self.w_k = nn.Linear(token_dim, token_dim, bias=False)
-        self.w_v = nn.Linear(token_dim, token_dim, bias=False)
-        self.w_o = nn.Linear(token_dim, token_dim)
-        self.drop = nn.Dropout(dropout)
-
-    def forward(
-        self,
-        query_tokens: torch.Tensor,   # [B, Q, D]（高阶混合后的语义 Query Token）
-        seq_tokens: torch.Tensor,     # [B, K, D]（检索出的 Top-K 历史序列 Token）
-        seq_mask: torch.Tensor,       # [B, K]
-    ) -> torch.Tensor:
-        bsz, n_q, _ = query_tokens.shape
-        n_k = seq_tokens.shape[1]
-
-        q = self.w_q(self.norm_q(query_tokens)).view(bsz, n_q, self.num_heads, self.head_dim).transpose(1, 2)
-        kv = self.norm_kv(seq_tokens)
-        k = self.w_k(kv).view(bsz, n_k, self.num_heads, self.head_dim).transpose(1, 2)
-        v = self.w_v(kv).view(bsz, n_k, self.num_heads, self.head_dim).transpose(1, 2)
-
-        scores = torch.matmul(q.float(), k.float().transpose(-1, -2)) * self.scale  # [B, H, Q, K]
-        valid_mask = seq_mask.view(bsz, 1, 1, n_k) > 0.5
-        has_any = valid_mask.any(dim=-1, keepdim=True)
-        scores = scores.masked_fill(~valid_mask, -1e9)
-        attn = torch.softmax(scores, dim=-1) * valid_mask.float() * has_any.float()
-        attn = self.drop(attn).to(v.dtype)
-
-        out = torch.matmul(attn, v).transpose(1, 2).contiguous().view(bsz, n_q, self.token_dim)
-        return self.drop(self.w_o(out))
-
-
-def _build_semantic_groups(feature_map, embedding_dim: int) -> tuple[dict[str, list[str]], dict[str, int]]:
-    """根据 feature_map 的真实特征语义，自动将非序列特征划分为 6 个平衡的语义组。
-
-    在 KuaiRand-1K 上自然划分为：
-    1. user_profile:  用户显式画像（user_id, 活跃度, 粉丝/关注/好友/注册天数区间等）
-    2. user_onehot_a: 用户离散隐式画像前半组（onehot_feat0 ~ onehot_feat8）
-    3. user_onehot_b: 用户离散隐式画像后半组（onehot_feat9 ~ onehot_feat17）
-    4. context:       曝光上下文（tab, hour, dayofweek）
-    5. item_id_meta:  候选物品核心 ID 语义（video_id, author_id, music_id）
-    6. item_attr:     候选物品内容属性（video_type, upload_type, visible_status, music_type, primary_tag, duration_bucket）
-
-    共 6 个非序列语义 Token；配合 2 个序列兴趣 Token（短期 + 长期）恰好凑成 T = 8 个 Token，
-    与 token_dim = 64 / 128 天然整除（每个 head 8 / 16 维），完美契合无参 Multi-head Token Mixing！
-    """
-    groups: dict[str, list[str]] = {
-        "user_profile": [],
-        "user_onehot_a": [],
-        "user_onehot_b": [],
-        "context": [],
-        "item_id_meta": [],
-        "item_attr": [],
-    }
-    onehot_feats = []
-    for feat, spec in feature_map.features.items():
-        if spec.get("type") == "meta":
-            continue
-        src = spec.get("source", "")
-        if src == "item":
-            if feat in {"video_id", "author_id", "music_id"}:
-                groups["item_id_meta"].append(feat)
-            else:
-                groups["item_attr"].append(feat)
-        elif src == "context":
-            groups["context"].append(feat)
-        elif feat.startswith("onehot_feat"):
-            onehot_feats.append(feat)
-        else:
-            groups["user_profile"].append(feat)
-
-    mid = len(onehot_feats) // 2
-    groups["user_onehot_a"] = onehot_feats[:mid]
-    groups["user_onehot_b"] = onehot_feats[mid:]
-
-    # 过滤掉空组（确保在任意数据集/单测小 schema 上也能自适应工作）
-    non_empty = {k: v for k, v in groups.items() if len(v) > 0}
-    group_dims = {}
-    for gname, cols in non_empty.items():
-        group_dims[gname] = sum(
-            feature_map.features[c].get("embedding_dim", embedding_dim) for c in cols
-        )
-    return non_empty, group_dims
+# ==============================================================================
+# Part 2: 主力精排模型（含序列侧梯度解耦）
+# ==============================================================================
 
 
 class _BaseRankMixerLongCTR(BaseModel):
-    """共享 LongCTR 输入解包、语义分组与训练接口的基类。"""
+    """共享 LongCTR 输入解包、语义分组、Embedding 查表与序列侧梯度解耦的基类。"""
 
     def __init__(
         self,
@@ -549,8 +463,11 @@ class _BaseRankMixerLongCTR(BaseModel):
 
         target_emb = torch.cat(target_parts, dim=-1)  # [B, item_info_dim]
         seq_emb = torch.cat(seq_parts, dim=-1)        # [B, L, item_info_dim]
-        # 序列侧 Embedding 梯度解耦：抑制长序列对共享稀疏 ID Embedding 表的高频反传过拟合
-        # seq_grad_scale == 0.0 等价于 stop_gradient；0 < scale < 1 仅按比例缩放反传给共享表的序列梯度
+
+        # 序列侧 Embedding 梯度解耦：仅抑制长序列回流至共享稀疏 ID Embedding 表的高频梯度，
+        # 目标侧 target_emb 与下游 seq_encoder / RankMixer 参数均保持正常反传。
+        # - seq_grad_scale == 0.0: 严格 stop_gradient（实测效果最优，且训推提速 ~16%~19%、省显存 ~25%）
+        # - 0 < seq_grad_scale < 1: Straight-Through 梯度缩放（前向值不变，反向梯度按比例衰减）
         if self.seq_grad_scale == 0.0:
             seq_emb = seq_emb.detach()
         elif self.seq_grad_scale < 1.0:
@@ -569,103 +486,15 @@ class _BaseRankMixerLongCTR(BaseModel):
         return grouped_embs, target_emb, seq_emb
 
 
-class RankMixerCTR(_BaseRankMixerLongCTR):
-    """纯非序列 RankMixer 精排模型（可选并联轻量 Low-Rank 显式乘性交叉高速路）。"""
-
-    def __init__(
-        self,
-        feature_map,
-        model_id="RankMixerCTR",
-        gpu=-1,
-        learning_rate=1e-3,
-        embedding_dim=16,
-        token_dim=96,
-        num_layers=3,
-        ffn_mult=2,
-        net_dropout=0.1,
-        use_mixing=True,
-        shared_ffn=False,
-        use_cross_highway=False,
-        cross_layers=2,
-        cross_rank=32,
-        **kwargs,
-    ):
-        super().__init__(
-            feature_map,
-            model_id=model_id,
-            gpu=gpu,
-            learning_rate=learning_rate,
-            embedding_dim=embedding_dim,
-            **kwargs,
-        )
-        self.use_cross_highway = bool(use_cross_highway)
-        self.tokenizer = SemanticTokenizer(self.group_dims, token_dim=token_dim, dropout=net_dropout)
-        n_tokens = self.tokenizer.num_tokens
-        self.blocks = nn.ModuleList([
-            RankMixerBlock(
-                num_tokens=n_tokens,
-                token_dim=token_dim,
-                ffn_mult=ffn_mult,
-                dropout=net_dropout,
-                use_mixing=use_mixing,
-                shared_ffn=shared_ffn,
-            )
-            for _ in range(int(num_layers))
-        ])
-        self.final_norm = nn.LayerNorm(token_dim)
-        if self.use_cross_highway:
-            raw_dim = sum(self.group_dims.values())
-            self.cross_highway = LowRankCrossHighway(
-                input_dim=raw_dim,
-                out_dim=token_dim,
-                num_layers=cross_layers,
-                low_rank=cross_rank,
-                dropout=net_dropout,
-            )
-            head_in_dim = token_dim * 2
-        else:
-            self.cross_highway = None
-            head_in_dim = token_dim
-        # 按 RankMixer 论文设计对输出 Token 做 Mean Pooling（[B, T, D] -> [B, D]），
-        # 避免展平高维直连单输出线性层在 Adam 初期导致 logit 过大、Sigmoid 饱和死梯度
-        self.head = nn.Linear(head_in_dim, 1)
-
-        self.compile(kwargs["optimizer"], kwargs["loss"], learning_rate)
-        self.reset_parameters()
-        res_scale = (2.0 * max(1, int(num_layers))) ** -0.5
-        for blk in self.blocks:
-            if not blk.ffn.shared_ffn:
-                blk.ffn._init_per_token_weights(residual_scale=res_scale)
-        if self.cross_highway is not None:
-            self.cross_highway._init_small_residual()
-        nn.init.normal_(self.head.weight, mean=0.0, std=0.01)
-        nn.init.zeros_(self.head.bias)
-        self.model_to_device()
-
-    def forward(self, inputs):
-        x_dict, item_dict, mask = self.get_inputs(inputs)
-        grouped_embs, _, _ = self._extract_grouped_and_seq(x_dict, item_dict, mask)
-        tokens = self.tokenizer(grouped_embs)  # [B, T_nonseq, D]
-        for blk in self.blocks:
-            tokens = blk(tokens)
-        tokens = self.final_norm(tokens)
-        pooled = tokens.mean(dim=1)            # [B, D]
-        if self.cross_highway is not None:
-            x_raw = torch.cat([grouped_embs[name] for name in self.tokenizer.group_names], dim=-1)
-            cross_vec = self.cross_highway(x_raw)
-            pooled = torch.cat([pooled, cross_vec], dim=-1)
-        logits = self.head(pooled)
-        y_pred = self.output_activation(logits)
-        return {"y_pred": y_pred}
-
-
 class LongSeqRankMixer(_BaseRankMixerLongCTR):
-    """V1 融合架构：TWIN 一致性两阶段长序列检索 + RankMixer 统一深度交互。
+    """主力融合架构：两阶段长序列检索 + RankMixer 主干 + 可选低秩 Cross 高速路 + 序列侧梯度解耦。
 
     数据流：
-      非序列特征  --> SemanticTokenizer           --> [B, 6, D]
-      长序列(L)   --> ConsistentTwoStageSeqEncoder --> short_tok [B, 1, D] + long_tok [B, 1, D]
-      统一拼接    --> [B, 8, D] --> N 层 RankMixerBlock (Token Mixing + PFFN) --> CTR 概率
+      非序列特征  --> SemanticTokenizer              --> [B, 6, D]
+      长序列(L)   --> (可选 stop_grad) + TwoStageSeq --> short_tok [B, 1, D] + long_tok [B, 1, D]
+      统一拼接    --> [B, 8, D] --> N 层 RankMixerBlock (Token Mixing + PFFN) --> MeanPool [B, D]
+      并联分支    --> (可选) LowRankCrossHighway(x_raw)                       --> cross_vec [B, D]
+      融合预测    --> Concat([pooled, cross_vec]) --> Linear --> FP32 Sigmoid --> CTR 概率
     """
 
     def __init__(
@@ -771,14 +600,212 @@ class LongSeqRankMixer(_BaseRankMixerLongCTR):
         return {"y_pred": y_pred}
 
 
-class LiteMixFormer(_BaseRankMixerLongCTR):
-    """V2 融合架构：轻量 MixFormer —— 非序列 Token Mixing 与长序列 Cross-Attention 交替双向耦合。
+class RankMixerCTR(_BaseRankMixerLongCTR):
+    """纯非序列 RankMixer 精排模型（可选并联轻量 Low-Rank 显式乘性交叉高速路，用于无历史对照）。"""
 
-    【相对 V1 的核心差异】
-    V1 先静态聚合出短期/长期兴趣向量再送入 RankMixer；
-    V2 在每一层 RankMixerBlock 之后，让已经融合了用户+场景+候选高阶信息的两个兴趣/查询槽位
-    作为动态 Query，反过来对 GSU 检索出的 Top-K 行为序列做 Cross-Attention，
-    实现“高阶上下文反哺长序列兴趣提取”的深层双向联合建模。
+    def __init__(
+        self,
+        feature_map,
+        model_id="RankMixerCTR",
+        gpu=-1,
+        learning_rate=1e-3,
+        embedding_dim=16,
+        token_dim=96,
+        num_layers=3,
+        ffn_mult=2,
+        net_dropout=0.1,
+        use_mixing=True,
+        shared_ffn=False,
+        use_cross_highway=False,
+        cross_layers=2,
+        cross_rank=32,
+        **kwargs,
+    ):
+        super().__init__(
+            feature_map,
+            model_id=model_id,
+            gpu=gpu,
+            learning_rate=learning_rate,
+            embedding_dim=embedding_dim,
+            **kwargs,
+        )
+        self.use_cross_highway = bool(use_cross_highway)
+        self.tokenizer = SemanticTokenizer(self.group_dims, token_dim=token_dim, dropout=net_dropout)
+        n_tokens = self.tokenizer.num_tokens
+        self.blocks = nn.ModuleList([
+            RankMixerBlock(
+                num_tokens=n_tokens,
+                token_dim=token_dim,
+                ffn_mult=ffn_mult,
+                dropout=net_dropout,
+                use_mixing=use_mixing,
+                shared_ffn=shared_ffn,
+            )
+            for _ in range(int(num_layers))
+        ])
+        self.final_norm = nn.LayerNorm(token_dim)
+        if self.use_cross_highway:
+            raw_dim = sum(self.group_dims.values())
+            self.cross_highway = LowRankCrossHighway(
+                input_dim=raw_dim,
+                out_dim=token_dim,
+                num_layers=cross_layers,
+                low_rank=cross_rank,
+                dropout=net_dropout,
+            )
+            head_in_dim = token_dim * 2
+        else:
+            self.cross_highway = None
+            head_in_dim = token_dim
+        # 按 RankMixer 论文设计对输出 Token 做 Mean Pooling（[B, T, D] -> [B, D]），
+        # 避免展平高维直连单输出线性层在 Adam 初期导致 logit 过大、Sigmoid 饱和死梯度
+        self.head = nn.Linear(head_in_dim, 1)
+
+        self.compile(kwargs["optimizer"], kwargs["loss"], learning_rate)
+        self.reset_parameters()
+        res_scale = (2.0 * max(1, int(num_layers))) ** -0.5
+        for blk in self.blocks:
+            if not blk.ffn.shared_ffn:
+                blk.ffn._init_per_token_weights(residual_scale=res_scale)
+        if self.cross_highway is not None:
+            self.cross_highway._init_small_residual()
+        nn.init.normal_(self.head.weight, mean=0.0, std=0.01)
+        nn.init.zeros_(self.head.bias)
+        self.model_to_device()
+
+    def forward(self, inputs):
+        x_dict, item_dict, mask = self.get_inputs(inputs)
+        grouped_embs, _, _ = self._extract_grouped_and_seq(x_dict, item_dict, mask)
+        tokens = self.tokenizer(grouped_embs)  # [B, T_nonseq, D]
+        for blk in self.blocks:
+            tokens = blk(tokens)
+        tokens = self.final_norm(tokens)
+        pooled = tokens.mean(dim=1)            # [B, D]
+        if self.cross_highway is not None:
+            x_raw = torch.cat([grouped_embs[name] for name in self.tokenizer.group_names], dim=-1)
+            cross_vec = self.cross_highway(x_raw)
+            pooled = torch.cat([pooled, cross_vec], dim=-1)
+        logits = self.head(pooled)
+        y_pred = self.output_activation(logits)
+        return {"y_pred": y_pred}
+
+
+# ==============================================================================
+# Part 3: 语义分组辅助函数
+# ==============================================================================
+
+
+def _build_semantic_groups(feature_map, embedding_dim: int) -> tuple[dict[str, list[str]], dict[str, int]]:
+    """根据 feature_map 的真实特征语义，自动将非序列特征划分为 6 个平衡的语义组。
+
+    在 KuaiRand-1K 上自然划分为：
+    1. user_profile:  用户显式画像（user_id, 活跃度, 粉丝/关注/好友/注册天数区间等）
+    2. user_onehot_a: 用户离散隐式画像前半组（onehot_feat0 ~ onehot_feat8）
+    3. user_onehot_b: 用户离散隐式画像后半组（onehot_feat9 ~ onehot_feat17）
+    4. context:       曝光上下文（tab, hour, dayofweek）
+    5. item_id_meta:  候选物品核心 ID 语义（video_id, author_id, music_id）
+    6. item_attr:     候选物品内容属性（video_type, upload_type, visible_status, music_type, primary_tag, duration_bucket）
+
+    共 6 个非序列语义 Token；配合 2 个序列兴趣 Token（短期 + 长期）恰好凑成 T = 8 个 Token，
+    与 token_dim = 64 / 128 天然整除（每个 head 8 / 16 维），完美契合无参 Multi-head Token Mixing！
+    """
+    groups: dict[str, list[str]] = {
+        "user_profile": [],
+        "user_onehot_a": [],
+        "user_onehot_b": [],
+        "context": [],
+        "item_id_meta": [],
+        "item_attr": [],
+    }
+    onehot_feats = []
+    for feat, spec in feature_map.features.items():
+        if spec.get("type") == "meta":
+            continue
+        src = spec.get("source", "")
+        if src == "item":
+            if feat in {"video_id", "author_id", "music_id"}:
+                groups["item_id_meta"].append(feat)
+            else:
+                groups["item_attr"].append(feat)
+        elif src == "context":
+            groups["context"].append(feat)
+        elif feat.startswith("onehot_feat"):
+            onehot_feats.append(feat)
+        else:
+            groups["user_profile"].append(feat)
+
+    mid = len(onehot_feats) // 2
+    groups["user_onehot_a"] = onehot_feats[:mid]
+    groups["user_onehot_b"] = onehot_feats[mid:]
+
+    # 过滤掉空组（确保在任意数据集/单测小 schema 上也能自适应工作）
+    non_empty = {k: v for k, v in groups.items() if len(v) > 0}
+    group_dims = {}
+    for gname, cols in non_empty.items():
+        group_dims[gname] = sum(
+            feature_map.features[c].get("embedding_dim", embedding_dim) for c in cols
+        )
+    return non_empty, group_dims
+
+
+# ==============================================================================
+# Part 4: 早期探索变体（归档，非最终主线；保留以兼容历史配置与单元测试）
+# ==============================================================================
+
+
+class ContextGuidedCrossAttention(nn.Module):
+    """[探索变体组件] 上下文感知的动态 Query 交叉注意力。
+
+    将当前层经过 Token Mixing 后的序列槽位作为动态 Query，
+    反过来对 Top-K 长序列做 Multi-Head Cross-Attention 并残差回注。
+    """
+
+    def __init__(self, token_dim: int, num_heads: int = 4, dropout: float = 0.1):
+        super().__init__()
+        assert token_dim % num_heads == 0
+        self.token_dim = int(token_dim)
+        self.num_heads = int(num_heads)
+        self.head_dim = self.token_dim // self.num_heads
+        self.scale = self.head_dim ** -0.5
+
+        self.norm_q = nn.LayerNorm(token_dim)
+        self.norm_kv = nn.LayerNorm(token_dim)
+        self.w_q = nn.Linear(token_dim, token_dim, bias=False)
+        self.w_k = nn.Linear(token_dim, token_dim, bias=False)
+        self.w_v = nn.Linear(token_dim, token_dim, bias=False)
+        self.w_o = nn.Linear(token_dim, token_dim)
+        self.drop = nn.Dropout(dropout)
+
+    def forward(
+        self,
+        query_tokens: torch.Tensor,   # [B, Q, D]（高阶混合后的语义 Query Token）
+        seq_tokens: torch.Tensor,     # [B, K, D]（检索出的 Top-K 历史序列 Token）
+        seq_mask: torch.Tensor,       # [B, K]
+    ) -> torch.Tensor:
+        bsz, n_q, _ = query_tokens.shape
+        n_k = seq_tokens.shape[1]
+
+        q = self.w_q(self.norm_q(query_tokens)).view(bsz, n_q, self.num_heads, self.head_dim).transpose(1, 2)
+        kv = self.norm_kv(seq_tokens)
+        k = self.w_k(kv).view(bsz, n_k, self.num_heads, self.head_dim).transpose(1, 2)
+        v = self.w_v(kv).view(bsz, n_k, self.num_heads, self.head_dim).transpose(1, 2)
+
+        scores = torch.matmul(q.float(), k.float().transpose(-1, -2)) * self.scale  # [B, H, Q, K]
+        valid_mask = seq_mask.view(bsz, 1, 1, n_k) > 0.5
+        has_any = valid_mask.any(dim=-1, keepdim=True)
+        scores = scores.masked_fill(~valid_mask, -1e9)
+        attn = torch.softmax(scores, dim=-1) * valid_mask.float() * has_any.float()
+        attn = self.drop(attn).to(v.dtype)
+
+        out = torch.matmul(attn, v).transpose(1, 2).contiguous().view(bsz, n_q, self.token_dim)
+        return self.drop(self.w_o(out))
+
+
+class LiteMixFormer(_BaseRankMixerLongCTR):
+    """[探索变体] 层间双向交替交叉架构（每层 RankMixerBlock 后接一次 Top-K Cross-Attention）。
+
+    实测在 KuaiRand-1K 上精度与效率均弱于主线方案 `LongSeqRankMixer + Cross + seq_grad_scale=0.0`，
+    此处保留作为对照实验归档。
     """
 
     def __init__(
