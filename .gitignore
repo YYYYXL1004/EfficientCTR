@@ -12,10 +12,7 @@ runs/*
 !data/raw/.gitkeep
 !data/processed/.gitkeep
 !runs/.gitkeep
-docs/papers/
-docs/7-day-sprint-plan.md
-docs/progress-and-interview-log.md
-docs/qa-self-check.md
+docs/
 CV
 CAGRec
 Y_TencentGR

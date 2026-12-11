@@ -2,13 +2,6 @@
 
 一个面向 **超长用户行为序列** 与 **高效特征交互（Token Mixing）** 的可复现 CTR 精排实验项目，基于真实工业推荐日志 **KuaiRand-1K**（1171 万条标准推荐曝光，用户历史中位长度 4700+）构建严格防时间穿越的数据管线，并在 RTX 3090 上系统对比经典特征交互（DCNv2）、短/长序列建模（DIN / SIM / TWIN）与现代 Token Mixing 精排架构（RankMixer / MixFormer）。
 
-> **文档导航**
-> - [环境配置与 3090 一键同步指南](docs/environment.md)
-> - [数据集组织与向量化 DataLoader 源码解析](docs/00-Dataset组织与Dataloader加载.md)
-> - [RankMixer 架构原理与源码解析](docs/01-RankMixer原理与源码笔记.md)
-> - [CTR 精排前置扫盲手册（含特征交叉 & 长序列演进）](docs/ctr-prerequisites-guide.md)
-> - [2025–2026 工业精排前沿全景与融合架构设计](docs/2026-ranking-frontier.md)
-
 ---
 
 ## 一、模型架构与核心工程亮点
@@ -103,7 +96,6 @@ EfficientCTR/
 ├── data/
 │   ├── raw/                 # 原始数据（Git 忽略）
 │   └── processed/           # 预处理后 Parquet 与审计文件（Git 忽略）
-├── docs/                    # 环境指南、源码解析笔记、CTR 基础与前沿调研
 ├── models/
 │   ├── fast_longctr_dataloader.py  # 向量化高速长序列 DataLoader
 │   ├── rankmixer.py                # RankMixer / LongSeqRankMixer / LiteMixFormer
